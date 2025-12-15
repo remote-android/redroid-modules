@@ -1,12 +1,11 @@
-English | [简体中文](./README_zh.md)
 # ReDroid Kernel Modules
 This repository contains the kernel modules necessary to run *ReDroid* instances.
 
-Currently, **4.14+** kernel is supported. Many Linux distributions already meet 
-this requirement (Ubuntu 16.04+, AmazonLinux 2, Alibaba Cloud Linux 2 etc.). If you are using
-customized kernel, make sure the corresponding kernel headers are present in your system.
+Currently, kernels **4.14** through **6.8+** are supported. Many Linux distributions meet 
+this requirement (Ubuntu 16.04 - 24.04, AmazonLinux 2, Alibaba Cloud Linux 2, etc.).
 
-**for kernel >= 5.7, please install either by building customized kernel or `modprobe` (Ubuntu etc.)**
+**Note for newer kernels (>= 5.7):**
+While some custom kernels may have `ashmem` and `binder` built-in, standard distribution kernels (like Ubuntu's generic kernel) often do not. In these cases, you should use this repository to compile and install the modules.
 
 ## Build & Deploy
 - [Manual](#manual)
@@ -21,6 +20,12 @@ customized kernel, make sure the corresponding kernel headers are present in you
 sudo apt-get install -y git kmod make gcc linux-headers-`uname -r`
 sudo make # build kernel modules
 sudo make install # build and install *unsigned* kernel modules
+
+# Ubuntu 24.04+ (Kernel 6.8+)
+sudo apt-get install -y git kmod make gcc linux-headers-`uname -r`
+make # build kernel modules
+# Load modules using the helper script
+sudo ./load_modules.sh
 
 # Ubuntu 20.04+ (kernel 5.0+)
 sudo modprobe ashmem_linux
@@ -60,6 +65,23 @@ grep binder /proc/filesystems # output should like: nodev	binder
 grep ashmem /proc/misc # output should like: 56 ashmem
 ```
 *Please refer the related docs if you want to sign these kernel modules.*
+
+## Testing
+You can verify the modules using the provided tests in `test/` directory.
+
+### Binder
+```bash
+cd test
+gcc -I../binder test.c -o binder_test
+sudo ./binder_test /dev/binderfs/binder-control my-test-binder
+```
+
+### Ashmem
+```bash
+cd test
+gcc ashmem_test.c -o ashmem_test
+sudo ./ashmem_test
+```
 
 ## DKMS
 DKMS can help to automatically build and deploy kernel modules if kernel upgraded.

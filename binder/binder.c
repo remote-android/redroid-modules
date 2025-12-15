@@ -76,6 +76,8 @@
 #include "binder_internal.h"
 #include "binder_trace.h"
 
+extern struct file *file_close_fd(unsigned int fd);
+
 static HLIST_HEAD(binder_deferred_list);
 static DEFINE_MUTEX(binder_deferred_lock);
 
@@ -470,6 +472,9 @@ struct binder_proc {
 	struct list_head waiting_threads;
 	int pid;
 	struct task_struct *tsk;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	const struct cred *cred;
+#endif
 	struct hlist_node deferred_work_node;
 	int deferred_work;
 	bool is_dead;
@@ -2232,9 +2237,17 @@ static void binder_deferred_fd_close(int fd)
 	if (!twcb)
 		return;
 	init_task_work(&twcb->twork, binder_do_fd_close);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	twcb->file = file_close_fd(fd);
+#else
 	__close_fd_get_file(fd, &twcb->file);
+#endif
 	if (twcb->file)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)
+		task_work_add(current, &twcb->twork, TWA_RESUME);
+#else
 		task_work_add(current, &twcb->twork, true);
+#endif
 	else
 		kfree(twcb);
 }
@@ -2435,7 +2448,11 @@ static int binder_translate_binder(struct flat_binder_object *fp,
 		ret = -EINVAL;
 		goto done;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	if (security_binder_transfer_binder(proc->cred, target_proc->cred)) {
+#else
 	if (security_binder_transfer_binder(proc->tsk, target_proc->tsk)) {
+#endif
 		ret = -EPERM;
 		goto done;
 	}
@@ -2481,7 +2498,11 @@ static int binder_translate_handle(struct flat_binder_object *fp,
 				  proc->pid, thread->pid, fp->handle);
 		return -EINVAL;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	if (security_binder_transfer_binder(proc->cred, target_proc->cred)) {
+#else
 	if (security_binder_transfer_binder(proc->tsk, target_proc->tsk)) {
+#endif
 		ret = -EPERM;
 		goto done;
 	}
@@ -2569,7 +2590,11 @@ static int binder_translate_fd(u32 fd, binder_size_t fd_offset,
 		ret = -EBADF;
 		goto err_fget;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	ret = security_binder_transfer_file(proc->cred, target_proc->cred, file);
+#else
 	ret = security_binder_transfer_file(proc->tsk, target_proc->tsk, file);
+#endif
 	if (ret < 0) {
 		ret = -EPERM;
 		goto err_security;
@@ -2842,7 +2867,11 @@ static void binder_transaction(struct binder_proc *proc,
 	struct binder_context *context = proc->context;
 	int t_debug_id = atomic_inc_return(&binder_last_id);
 	char *secctx = NULL;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+	struct lsmcontext lsmctx;
+#else
 	u32 secctx_sz = 0;
+#endif
 
 	e = binder_transaction_log_add(&binder_transaction_log);
 	e->debug_id = t_debug_id;
@@ -2968,8 +2997,13 @@ static void binder_transaction(struct binder_proc *proc,
 			return_error_line = __LINE__;
 			goto err_invalid_target_handle;
 		}
-		if (security_binder_transaction(proc->tsk,
-						target_proc->tsk) < 0) {
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	if (security_binder_transaction(proc->cred,
+					target_proc->cred) < 0) {
+#else
+	if (security_binder_transaction(proc->tsk,
+					target_proc->tsk) < 0) {
+#endif
 			return_error = BR_FAILED_REPLY;
 			return_error_param = -EPERM;
 			return_error_line = __LINE__;
@@ -3095,15 +3129,28 @@ static void binder_transaction(struct binder_proc *proc,
 		u32 secid;
 		size_t added_size;
 
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		secid = 0;
+#else
 		security_task_getsecid(proc->tsk, &secid);
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		ret = security_secid_to_secctx(secid, &lsmctx);
+		secctx = lsmctx.context;
+#else
 		ret = security_secid_to_secctx(secid, &secctx, &secctx_sz);
+#endif
 		if (ret) {
 			return_error = BR_FAILED_REPLY;
 			return_error_param = ret;
 			return_error_line = __LINE__;
 			goto err_get_secctx_failed;
 		}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		added_size = ALIGN(lsmctx.len, sizeof(u64));
+#else
 		added_size = ALIGN(secctx_sz, sizeof(u64));
+#endif
 		extra_buffers_size += added_size;
 		if (extra_buffers_size < added_size) {
 			/* integer overflow of extra_buffers_size */
@@ -3135,17 +3182,30 @@ static void binder_transaction(struct binder_proc *proc,
 		size_t buf_offset = ALIGN(tr->data_size, sizeof(void *)) +
 				    ALIGN(tr->offsets_size, sizeof(void *)) +
 				    ALIGN(extra_buffers_size, sizeof(void *)) -
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+				    ALIGN(lsmctx.len, sizeof(u64));
+#else
 				    ALIGN(secctx_sz, sizeof(u64));
+#endif
 
 		t->security_ctx = (uintptr_t)t->buffer->user_data + buf_offset;
 		err = binder_alloc_copy_to_buffer(&target_proc->alloc,
 						  t->buffer, buf_offset,
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+						  secctx, lsmctx.len);
+#else
 						  secctx, secctx_sz);
+#endif
 		if (err) {
 			t->security_ctx = 0;
 			WARN_ON(1);
 		}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		lsmctx.context = secctx;
+		security_release_secctx(&lsmctx);
+#else
 		security_release_secctx(secctx, secctx_sz);
+#endif
 		secctx = NULL;
 	}
 	t->buffer->debug_id = t->debug_id;
@@ -3202,7 +3262,11 @@ static void binder_transaction(struct binder_proc *proc,
 	off_end_offset = off_start_offset + tr->offsets_size;
 	sg_buf_offset = ALIGN(off_end_offset, sizeof(void *));
 	sg_buf_end_offset = sg_buf_offset + extra_buffers_size -
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		ALIGN(lsmctx.len, sizeof(u64));
+#else
 		ALIGN(secctx_sz, sizeof(u64));
+#endif
 	off_min = 0;
 	for (buffer_offset = off_start_offset; buffer_offset < off_end_offset;
 	     buffer_offset += sizeof(binder_size_t)) {
@@ -3478,8 +3542,14 @@ err_copy_data_failed:
 	binder_alloc_free_buf(&target_proc->alloc, t->buffer);
 err_binder_alloc_buf_failed:
 err_bad_extra_size:
-	if (secctx)
+	if (secctx) {
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
+		lsmctx.context = secctx;
+		security_release_secctx(&lsmctx);
+#else
 		security_release_secctx(secctx, secctx_sz);
+#endif
+	}
 err_get_secctx_failed:
 	kfree(tcomplete);
 	binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
@@ -4073,7 +4143,9 @@ static int binder_wait_for_work(struct binder_thread *thread,
 	struct binder_proc *proc = thread->proc;
 	int ret = 0;
 
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	freezer_do_not_count();
+#endif
 	binder_inner_proc_lock(proc);
 	for (;;) {
 		prepare_to_wait(&thread->wait, &wait, TASK_INTERRUPTIBLE);
@@ -4093,7 +4165,9 @@ static int binder_wait_for_work(struct binder_thread *thread,
 	}
 	finish_wait(&thread->wait, &wait);
 	binder_inner_proc_unlock(proc);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
 	freezer_count();
+#endif
 
 	return ret;
 }
@@ -4696,6 +4770,9 @@ static void binder_free_proc(struct binder_proc *proc)
 	}
 	binder_alloc_deferred_release(&proc->alloc);
 	put_task_struct(proc->tsk);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	put_cred(proc->cred);
+#endif
 	binder_stats_deleted(BINDER_STAT_PROC);
 	kfree(proc);
 }
@@ -4906,7 +4983,11 @@ static int binder_ioctl_set_ctx_mgr(struct file *filp,
 		ret = -EBUSY;
 		goto out;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	ret = security_binder_set_context_mgr(proc->cred);
+#else
 	ret = security_binder_set_context_mgr(proc->tsk);
+#endif
 	if (ret < 0)
 		goto out;
 	if (uid_valid(context->binder_context_mgr_uid)) {
@@ -5188,8 +5269,13 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
 		failure_string = "bad vm_flags";
 		goto err_bad_arg;
 	}
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
+	vm_flags_set(vma, VM_DONTCOPY | VM_MIXEDMAP);
+	vm_flags_clear(vma, VM_MAYWRITE);
+#else
 	vma->vm_flags |= VM_DONTCOPY | VM_MIXEDMAP;
 	vma->vm_flags &= ~VM_MAYWRITE;
+#endif
 
 	vma->vm_ops = &binder_vm_ops;
 	vma->vm_private_data = proc;
@@ -5223,6 +5309,9 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	spin_lock_init(&proc->outer_lock);
 	get_task_struct(current->group_leader);
 	proc->tsk = current->group_leader;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 2)
+	proc->cred = get_cred(filp->f_cred);
+#endif
 	INIT_LIST_HEAD(&proc->todo);
 	proc->default_priority = task_nice(current);
 	/* binderfs stashes devices in i_private */
