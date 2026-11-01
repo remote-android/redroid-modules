@@ -374,7 +374,12 @@ ashmem_vmfile_get_unmapped_area(struct file *file, unsigned long addr,
 				unsigned long len, unsigned long pgoff,
 				unsigned long flags)
 {
+	#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 19, 0)
+	/* noyau >= 6.19/7.0 : l'argument mm a ete retire */
+	return mm_get_unmapped_area(file, addr, len, pgoff, flags);
+#else
 	return mm_get_unmapped_area(current->mm, file, addr, len, pgoff, flags);
+#endif
 }
 
 static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
@@ -414,7 +419,16 @@ static int ashmem_mmap(struct file *file, struct vm_area_struct *vma)
 			name = asma->name;
 
 		/* ... and allocate the backing shmem file */
+#ifdef vma_flags_test
+		{
+			/* noyau >= 6.19/7.0 : shmem_file_setup attend le nouveau type vma_flags_t */
+			vma_flags_t fl = EMPTY_VMA_FLAGS;
+			vma_flags_set_word(&fl, vma->vm_flags);
+			vmfile = shmem_file_setup(name, asma->size, fl);
+		}
+#else
 		vmfile = shmem_file_setup(name, asma->size, vma->vm_flags);
+#endif
 		if (IS_ERR(vmfile)) {
 			ret = PTR_ERR(vmfile);
 			goto out;
